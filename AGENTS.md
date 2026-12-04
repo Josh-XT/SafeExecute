@@ -6,7 +6,7 @@ Guidance for coding agents working in `Josh-XT/SafeExecute`.
 
 `SafeExecute` provides both:
 1. A Python package (`safeexecute`, defined in `setup.py` / `pyproject.toml`, dependency `docker>=7.1.0`, Python `>=3.10`) for running untrusted Python code, shell commands, OpenAI Codex CLI, and GitHub Copilot CLI inside isolated Docker containers.
-2. The `joshxt/safeexecute:latest` Docker image (`Dockerfile`, based on `python:3.11-bookworm`) preloaded with scientific Python packages, Chromium via Playwright + `cloakbrowser`, Rust (`stable` with `rustfmt` & `clippy`), Node 24 + TypeScript, coding agent CLIs, PowerShell + ExchangeOnlineManagement, and document/media/linting tools.
+2. The `joshxt/safeexecute:latest` Docker image (`Dockerfile`, based on `python:3.13-trixie`) preloaded with scientific Python packages, Chromium via Playwright + `cloakbrowser`, Rust (`stable` with `rustfmt` & `clippy`), Node 24 + TypeScript, coding agent CLIs, PowerShell + ExchangeOnlineManagement, and document/media/linting tools.
 
 ## Layout
 
