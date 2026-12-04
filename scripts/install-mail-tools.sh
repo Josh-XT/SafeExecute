@@ -5,7 +5,7 @@ set -euo pipefail
 # the scientific, browser, Rust and coding-agent toolchains.
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-apt-get install -y --no-install-recommends dnsutils libicu72 libgssapi-krb5-2 libunwind8
+apt-get install -y --no-install-recommends dnsutils libicu76 libgssapi-krb5-2 libunwind8
 rm -rf /var/lib/apt/lists/*
 
 version="${POWERSHELL_VERSION:-7.4.20}"
