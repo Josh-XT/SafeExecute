@@ -8,9 +8,9 @@ apt-get update
 apt-get install -y --no-install-recommends pandoc lmodern texlive-latex-base texlive-fonts-recommended
 rm -rf /var/lib/apt/lists/*
 
-# Isolated Python ignores the image's Debian PYTHONPATH. Install six into the
-# interpreter's own site-packages for pandas/python-dateutil under python -I.
-python3 -I -m pip install --no-cache-dir \
+# Isolated Python ignores the image's Debian PYTHONPATH; unset PYTHONPATH too
+# so pip build subprocesses also install purely into /usr/local site-packages.
+env -u PYTHONPATH python3 -I -m pip install --no-cache-dir \
     "black==${BLACK_VERSION:-26.10.1}" \
     "pylint==${PYLINT_VERSION:-4.1.3}" \
     six==1.17.0
