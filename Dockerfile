@@ -102,9 +102,13 @@ RUN groupadd -g 1000 safeexecute && \
     echo "safeexecute ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/safeexecute && \
     chmod 0440 /etc/sudoers.d/safeexecute
 
-RUN python -m pip install "pip @ https://files.pythonhosted.org/packages/3f/06/3e4420302363fbb71be3c7f35ce042f54bfca330e3e66b3a2e3c4cca579f/pip-26.2.2-py3-none-any.whl#sha256=fd7f4dfa8190e014013b9f08f3e973f4e4c26ffd179a204895533a7254813a70" && \
-    python -m pip install --upgrade setuptools wheel && \
-    python -m pip install \
+# Run pip in isolated mode (-I) with PYTHONPATH unset so Debian apt packages
+# (such as python3-pil or python3-packaging in /usr/lib/python3/dist-packages)
+# cannot satisfy requirements (including in build-isolation subprocesses) and
+# leave /usr/local/lib/python3.13/site-packages incomplete for `python3 -I`.
+RUN env -u PYTHONPATH python -I -m pip install "pip @ https://files.pythonhosted.org/packages/3f/06/3e4420302363fbb71be3c7f35ce042f54bfca330e3e66b3a2e3c4cca579f/pip-26.2.2-py3-none-any.whl#sha256=fd7f4dfa8190e014013b9f08f3e973f4e4c26ffd179a204895533a7254813a70" && \
+    env -u PYTHONPATH python -I -m pip install --upgrade setuptools wheel && \
+    env -u PYTHONPATH python -I -m pip install \
         agixtsdk \
         attrs \
         "certifi>=2026.10.19" \
@@ -159,11 +163,11 @@ RUN python -m pip install "pip @ https://files.pythonhosted.org/packages/3f/06/3
         xlrd \
         yfinance
 
-RUN python -m playwright install chromium && \
+RUN env -u PYTHONPATH python -I -m playwright install chromium && \
     chmod -R a+rwX /ms-playwright
 
 # Keep expensive, unrelated dependencies ahead of the CLI refresh boundary.
-RUN pip install git+https://github.com/github/copilot-sdk.git#subdirectory=python
+RUN env -u PYTHONPATH python -I -m pip install git+https://github.com/github/copilot-sdk.git#subdirectory=python
 
 # Browser wrapper upgrades are rolled out by rebuilding this pinned image.
 ENV CLOAKBROWSER_AUTO_UPDATE=false
