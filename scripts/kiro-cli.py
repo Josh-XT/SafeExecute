@@ -18,9 +18,11 @@ def ensure_installed(home):
     if not home.is_absolute():
         raise ValueError("Kiro requires an absolute, scoped HOME")
     root = home / ".local/share/safeexecute/kiro"
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
     binary = root / ".local/bin/kiro-cli"
     ready = root / "installed"
+    if ready.is_file() and os.access(binary, os.X_OK):
+        return binary
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
     # Release the installation lock before running an arbitrarily long chat.
     with (root / "install.lock").open("a") as lock:
         deadline = time.monotonic() + INSTALL_TIMEOUT

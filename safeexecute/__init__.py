@@ -2,6 +2,7 @@ import os
 import re
 import ast
 import json
+import shlex
 import logging
 import docker
 import asyncio
@@ -87,15 +88,157 @@ _ANSI_ESCAPE_RE = re.compile(
     r"|\x1b\[[0-9]*[JKH]"
     r"|\r"
 )
+_CONTROL_CHAR_TABLE = str.maketrans(
+    "",
+    "",
+    "".join(
+        chr(code)
+        for code in (*range(0x00, 0x09), 0x0B, 0x0C, *range(0x0E, 0x20), 0x7F)
+    ),
+)
+_LINE_BREAK_RE = re.compile(r"[\r\n]")
+_IMPORT_FALLBACK_RE = re.compile(
+    r"^\s*(?:from|import)\s+([a-zA-Z_][a-zA-Z0-9_]*)", re.MULTILINE
+)
+_PIP_INSTALL_RE = re.compile(r"pip install\s+([\w\-\[\]>=<,.\s]+)")
+_WORKSPACE_PATTERNS = (
+    re.compile(r'(["\'])(/[^"\']*?/WORKSPACE/[^"\']+?)(["\'])'),
+    re.compile(r'(["\'])(\./WORKSPACE/[^"\']+?)(["\'])'),
+)
+_TOOL_CALLS_RE = re.compile(r'"tool_calls":\s*\[(.*?)\]', re.DOTALL)
+_WHITESPACE_RE = re.compile(r"\s+")
+_SESSION_ID_RE = re.compile(r"\*\*Session ID:\*\*\s*`([a-f0-9-]+)`")
+
+_CODEX_TOOL_START_PATTERNS = (
+    "running command",
+    "reading",
+    "writing",
+    "creating",
+    "modifying",
+    "deleting",
+    "searching",
+    "checking",
+    "analyzing",
+    "scanning",
+    "cloning",
+    "fetching",
+    "pulling",
+    "pushing",
+    "committing",
+    "applying patch",
+)
+_CODEX_TOOL_COMPLETE_PATTERNS = (
+    "created",
+    "wrote",
+    "modified",
+    "deleted",
+    "found",
+    "completed",
+    "successfully",
+    "finished",
+    "updated",
+    "cloned",
+    "fetched",
+    "pulled",
+    "pushed",
+    "committed",
+)
+_CODEX_THINKING_PATTERNS = (
+    "i'll",
+    "i will",
+    "let me",
+    "first,",
+    "next,",
+    "plan:",
+    "approach:",
+)
+
+_COPILOT_SKIP_PREFIXES = ("Total ", "Usage by", "Session exported")
+_COPILOT_LINEBREAK_BEFORE_PATTERNS = (
+    "cloning",
+    "clone ",
+    "intent:",
+    "i'll clone",
+    "let me clone",
+    "i'll start by",
+    "first, i'll",
+    "i will ",
+    "let me ",
+    "now i'll",
+    "next, i'll",
+    "analyzing",
+    "examining",
+)
+_COPILOT_TOOL_START_PATTERNS = (
+    "reading file",
+    "reading `",
+    "writing file",
+    "writing to",
+    "creating file",
+    "creating `",
+    "modifying",
+    "deleting",
+    "searching",
+    "running command",
+    "executing",
+    "checking",
+    "analyzing",
+    "scanning",
+    "cloning",
+    "fetching",
+    "pulling",
+    "pushing",
+    "committing",
+    "staging",
+    "looking at",
+    "examining",
+)
+_COPILOT_TOOL_COMPLETE_PATTERNS = (
+    "created `",
+    "wrote to",
+    "modified `",
+    "deleted",
+    "found",
+    "completed",
+    "successfully",
+    "done",
+    "finished",
+    "updated `",
+    "cloned",
+    "fetched",
+    "pulled",
+    "pushed",
+    "committed",
+)
+_COPILOT_INTENT_PATTERNS = (
+    "let me ",
+    "i'll ",
+    "i will ",
+    "now i",
+    "first,",
+    "next,",
+    "intent:",
+    "plan:",
+    "approach:",
+)
 
 
 def _strip_ansi(text: str) -> str:
     """Remove ANSI escape codes and non-printable control characters."""
     if not text:
         return text
-    text = _ANSI_ESCAPE_RE.sub("", text)
-    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text)
-    return text
+    if "\x1b" in text or "\r" in text:
+        text = _ANSI_ESCAPE_RE.sub("", text)
+    return text.translate(_CONTROL_CHAR_TABLE)
+
+
+def _drain_stream_lines(line_buffer: str, chunk_str: str) -> tuple[list[str], str]:
+    """Append chunk_str to line_buffer and split complete lines in O(N) time."""
+    combined = line_buffer + chunk_str
+    if "\n" not in combined and "\r" not in combined:
+        return [], combined
+    parts = _LINE_BREAK_RE.split(combined)
+    return parts[:-1], parts[-1]
 
 
 def _resolve_docker_volume_path(working_directory: str) -> str:
@@ -151,8 +294,7 @@ def _workspace_permission_repair_script(uid: int, gid: int) -> str:
 
     return f"""
 find /workspace -xdev \\( -uid 0 -o -gid 0 \\) -exec chown -h {uid}:{gid} {{}} + 2>/dev/null || true
-find /workspace -xdev -type d -uid {uid} -exec chmod u+rwx {{}} + 2>/dev/null || true
-find /workspace -xdev -type f -uid {uid} -exec chmod u+rw {{}} + 2>/dev/null || true
+find /workspace -xdev -uid {uid} \\( \\( -type d ! -perm -u=rwx -exec chmod u+rwx {{}} + \\) -o \\( -type f ! -perm -u=rw -exec chmod u+rw {{}} + \\) \\) 2>/dev/null || true
 """.strip()
 
 
@@ -246,6 +388,7 @@ class ConversationContainerManager:
         self._container_lock = threading.Lock()
         self._cleanup_thread = None
         self._running = True
+        self._stop_event = threading.Event()
         self._start_cleanup_thread()
         logging.info("ConversationContainerManager initialized")
 
@@ -258,11 +401,9 @@ class ConversationContainerManager:
                     self._cleanup_expired_containers()
                 except Exception as e:
                     logging.debug(f"Error in cleanup thread: {e}")
-                # Check every 60 seconds
-                for _ in range(60):
-                    if not self._running:
-                        break
-                    time.sleep(1)
+                # Check every 60 seconds; wake immediately on shutdown
+                if self._stop_event.wait(60):
+                    break
 
         self._cleanup_thread = threading.Thread(target=cleanup_loop, daemon=True)
         self._cleanup_thread.start()
@@ -358,14 +499,7 @@ class ConversationContainerManager:
         """
         # Use separate git token if provided, otherwise fall back to copilot token
         effective_git_token = git_token if git_token else github_token
-        client = docker.from_env()
-
-        # Ensure image exists
-        try:
-            client.images.get(IMAGE_NAME)
-        except:
-            logging.info(f"Pulling image {IMAGE_NAME}")
-            client.images.pull(IMAGE_NAME)
+        client = install_docker_image()
 
         # Create copilot config directory for session persistence
         copilot_config_dir = os.path.join(working_directory, ".copilot_config")
@@ -484,6 +618,7 @@ class ConversationContainerManager:
     def shutdown(self):
         """Shutdown the manager and cleanup all containers."""
         self._running = False
+        self._stop_event.set()
         with self._container_lock:
             for conv_id in list(self._containers.keys()):
                 try:
@@ -538,8 +673,22 @@ IMPORT_TO_PACKAGE = {
 }
 
 
+_docker_client = None
+_docker_client_lock = threading.Lock()
+
+
+def _get_docker_client():
+    """Return a shared Docker client so HTTP/Unix socket pools are reused."""
+    global _docker_client
+    if _docker_client is None:
+        with _docker_client_lock:
+            if _docker_client is None:
+                _docker_client = docker.from_env()
+    return _docker_client
+
+
 def install_docker_image():
-    client = docker.from_env()
+    client = _get_docker_client()
     try:
         client.images.get(IMAGE_NAME)
         logging.info(f"Image '{IMAGE_NAME}' found locally")
@@ -565,10 +714,38 @@ def extract_imports(code: str) -> set:
                     imports.add(node.module.split(".")[0])
     except SyntaxError:
         # Fallback to regex if AST parsing fails
-        import_pattern = r"^\s*(?:from|import)\s+([a-zA-Z_][a-zA-Z0-9_]*)"
-        for match in re.finditer(import_pattern, code, re.MULTILINE):
+        for match in _IMPORT_FALLBACK_RE.finditer(code):
             imports.add(match.group(1))
     return imports
+
+
+def _build_import_install_command(imports: set) -> str:
+    """Build a single-process container command to detect and batch-install missing imports."""
+    if not imports:
+        return ""
+    pairs = [[imp, IMPORT_TO_PACKAGE.get(imp, imp)] for imp in sorted(imports)]
+    probe = (
+        "import importlib.util, json, subprocess, sys\n"
+        "stdlib = getattr(sys, 'stdlib_module_names', ())\n"
+        "missing = []\n"
+        "seen = set()\n"
+        "for mod, pkg in json.loads(sys.argv[1]):\n"
+        "    if mod in stdlib:\n"
+        "        continue\n"
+        "    try:\n"
+        "        spec = importlib.util.find_spec(mod)\n"
+        "    except Exception:\n"
+        "        spec = None\n"
+        "    if spec is None and pkg not in seen:\n"
+        "        seen.add(pkg)\n"
+        "        missing.append(pkg)\n"
+        "if missing:\n"
+        "    r = subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', *missing], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "    if r.returncode != 0 and len(missing) > 1:\n"
+        "        for pkg in missing:\n"
+        "            subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', pkg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+    )
+    return f"python -c {shlex.quote(probe)} {shlex.quote(json.dumps(pairs))} 2>/dev/null || true"
 
 
 def translate_paths_for_container(code: str, working_directory: str) -> str:
@@ -612,36 +789,28 @@ def translate_paths_for_container(code: str, working_directory: str) -> str:
 
     # Pattern 2: Handle paths that include WORKSPACE marker in various formats
     # e.g., /agixt/WORKSPACE/abc123/xyz789/file.csv
-    workspace_patterns = [
-        r'(["\'])(/[^"\']*?/WORKSPACE/[^"\']+?)(["\'])',  # Quoted absolute paths with WORKSPACE
-        r'(["\'])(\./WORKSPACE/[^"\']+?)(["\'])',  # Relative paths starting with ./WORKSPACE
-    ]
-
-    for pattern in workspace_patterns:
-        matches = re.findall(pattern, code)
-        for match in matches:
-            quote, full_path, end_quote = match
-            # Extract just the filename from the path
-            # The working_directory is the path up to and including the conversation folder
-            # So we want to extract the relative path from working_directory
-
-            # Try to find if the path starts with our working directory
-            if normalized_wd in full_path:
-                relative_part = full_path[len(normalized_wd) :].lstrip("/")
-                new_path = (
-                    f"/workspace/{relative_part}" if relative_part else "/workspace"
-                )
-                code = code.replace(
-                    f"{quote}{full_path}{end_quote}", f"{quote}{new_path}{end_quote}"
-                )
-            elif working_directory in full_path:
-                relative_part = full_path[len(working_directory) :].lstrip("/")
-                new_path = (
-                    f"/workspace/{relative_part}" if relative_part else "/workspace"
-                )
-                code = code.replace(
-                    f"{quote}{full_path}{end_quote}", f"{quote}{new_path}{end_quote}"
-                )
+    if "WORKSPACE/" in code:
+        for pattern in _WORKSPACE_PATTERNS:
+            for quote, full_path, end_quote in pattern.findall(code):
+                # Try to find if the path starts with our working directory
+                if normalized_wd in full_path:
+                    relative_part = full_path[len(normalized_wd) :].lstrip("/")
+                    new_path = (
+                        f"/workspace/{relative_part}" if relative_part else "/workspace"
+                    )
+                    code = code.replace(
+                        f"{quote}{full_path}{end_quote}",
+                        f"{quote}{new_path}{end_quote}",
+                    )
+                elif working_directory in full_path:
+                    relative_part = full_path[len(working_directory) :].lstrip("/")
+                    new_path = (
+                        f"/workspace/{relative_part}" if relative_part else "/workspace"
+                    )
+                    code = code.replace(
+                        f"{quote}{full_path}{end_quote}",
+                        f"{quote}{new_path}{end_quote}",
+                    )
 
     return code
 
@@ -664,7 +833,7 @@ def execute_python_code(
     )
 
     # Check if there are any explicit pip install commands in the code
-    explicit_packages = re.findall(r"pip install\s+([\w\-\[\]>=<,.\s]+)", code)
+    explicit_packages = _PIP_INSTALL_RE.findall(code)
     explicit_packages = [p.strip() for p in explicit_packages if p.strip()]
 
     # Strip out python code blocks if they exist in the code
@@ -694,12 +863,11 @@ def execute_python_code(
         for pkg in explicit_packages:
             install_commands.append(f"pip install -q {pkg} 2>/dev/null || true")
 
-        # Map imports to package names and install them
-        for imp in imports:
-            pkg_name = IMPORT_TO_PACKAGE.get(imp, imp)
-            install_commands.append(
-                f"python -c 'import {imp}' 2>/dev/null || pip install -q {pkg_name} 2>/dev/null || true"
-            )
+        # Probe all imported modules in a single fast find_spec pass and
+        # batch-install only genuinely missing packages.
+        import_install_cmd = _build_import_install_command(imports)
+        if import_install_cmd:
+            install_commands.append(import_install_cmd)
 
         # Create a wrapper script that installs deps then runs the code
         # Include iptables rules to block private network access
@@ -1059,57 +1227,13 @@ def _emit_codex_stream_event(
         return
 
     lower_content = stripped.lower()
-    tool_start_patterns = [
-        "running command",
-        "reading",
-        "writing",
-        "creating",
-        "modifying",
-        "deleting",
-        "searching",
-        "checking",
-        "analyzing",
-        "scanning",
-        "cloning",
-        "fetching",
-        "pulling",
-        "pushing",
-        "committing",
-        "applying patch",
-    ]
-    tool_complete_patterns = [
-        "created",
-        "wrote",
-        "modified",
-        "deleted",
-        "found",
-        "completed",
-        "successfully",
-        "finished",
-        "updated",
-        "cloned",
-        "fetched",
-        "pulled",
-        "pushed",
-        "committed",
-    ]
-    thinking_patterns = [
-        "i'll",
-        "i will",
-        "let me",
-        "first,",
-        "next,",
-        "plan:",
-        "approach:",
-    ]
-
-    if any(pattern in lower_content for pattern in tool_start_patterns):
+    if any(pattern in lower_content for pattern in _CODEX_TOOL_START_PATTERNS):
         event_type = "tool_start"
-    elif any(pattern in lower_content for pattern in tool_complete_patterns):
+    elif any(pattern in lower_content for pattern in _CODEX_TOOL_COMPLETE_PATTERNS):
         event_type = "tool_complete"
-    elif stripped.lower().startswith("error") or "error:" in lower_content:
+    elif lower_content.startswith("error") or "error:" in lower_content:
         event_type = "error"
-    elif any(pattern in lower_content for pattern in thinking_patterns):
+    elif any(pattern in lower_content for pattern in _CODEX_THINKING_PATTERNS):
         event_type = "thinking"
     else:
         event_type = "output"
@@ -1327,12 +1451,8 @@ def execute_openai_codex(
                     continue
                 chunk_str = _strip_ansi(chunk.decode("utf-8", errors="replace"))
                 all_output.append(chunk_str)
-                line_buffer += chunk_str
-                while "\n" in line_buffer or "\r" in line_buffer:
-                    if "\n" in line_buffer:
-                        line, line_buffer = line_buffer.split("\n", 1)
-                    else:
-                        line, line_buffer = line_buffer.split("\r", 1)
+                lines, line_buffer = _drain_stream_lines(line_buffer, chunk_str)
+                for line in lines:
                     _emit_codex_stream_event(
                         line, stream_callback, True, last_emit_time
                     )
@@ -1374,57 +1494,66 @@ def execute_openai_codex(
                 socket._sock.setblocking(False)
                 start_time = time_module.time()
                 timeout = 3600
+                last_reload_check = 0.0
+                eof_reached = False
 
                 while True:
-                    container.reload()
-                    if container.status != "running":
-                        try:
-                            while True:
-                                ready, _, _ = select.select([socket._sock], [], [], 0.1)
-                                if not ready:
-                                    break
-                                data = socket._sock.recv(4096)
-                                if not data:
-                                    break
-                                chunk_str = _strip_ansi(
-                                    data.decode("utf-8", errors="replace")
-                                )
-                                all_output.append(chunk_str)
-                                line_buffer += chunk_str
-                                while "\n" in line_buffer or "\r" in line_buffer:
-                                    if "\n" in line_buffer:
-                                        line, line_buffer = line_buffer.split("\n", 1)
-                                    else:
-                                        line, line_buffer = line_buffer.split("\r", 1)
-                                    _emit_codex_stream_event(
-                                        line, stream_callback, True, last_emit_time
-                                    )
-                        except Exception:
-                            pass
-                        break
-
-                    if time_module.time() - start_time > timeout:
+                    now = time_module.time()
+                    if now - start_time > timeout:
                         logging.warning("Codex container execution timed out")
                         break
+
+                    if eof_reached or (now - last_reload_check) >= 0.5:
+                        container.reload()
+                        last_reload_check = now
+                        if container.status != "running":
+                            try:
+                                while True:
+                                    ready, _, _ = select.select(
+                                        [socket._sock], [], [], 0.1
+                                    )
+                                    if not ready:
+                                        break
+                                    data = socket._sock.recv(65536)
+                                    if not data:
+                                        break
+                                    chunk_str = _strip_ansi(
+                                        data.decode("utf-8", errors="replace")
+                                    )
+                                    all_output.append(chunk_str)
+                                    lines, line_buffer = _drain_stream_lines(
+                                        line_buffer, chunk_str
+                                    )
+                                    for line in lines:
+                                        _emit_codex_stream_event(
+                                            line, stream_callback, True, last_emit_time
+                                        )
+                            except Exception:
+                                pass
+                            break
+                        if eof_reached:
+                            time_module.sleep(0.1)
+                            continue
 
                     try:
                         ready, _, _ = select.select([socket._sock], [], [], 0.5)
                         if ready:
-                            data = socket._sock.recv(4096)
+                            data = socket._sock.recv(65536)
                             if data:
                                 chunk_str = _strip_ansi(
                                     data.decode("utf-8", errors="replace")
                                 )
                                 all_output.append(chunk_str)
-                                line_buffer += chunk_str
-                                while "\n" in line_buffer or "\r" in line_buffer:
-                                    if "\n" in line_buffer:
-                                        line, line_buffer = line_buffer.split("\n", 1)
-                                    else:
-                                        line, line_buffer = line_buffer.split("\r", 1)
+                                lines, line_buffer = _drain_stream_lines(
+                                    line_buffer, chunk_str
+                                )
+                                for line in lines:
                                     _emit_codex_stream_event(
                                         line, stream_callback, True, last_emit_time
                                     )
+                            else:
+                                eof_reached = True
+                                last_reload_check = 0.0
                     except BlockingIOError:
                         pass
                     except Exception as e:
@@ -1435,12 +1564,8 @@ def execute_openai_codex(
                 for log_chunk in container.logs(stream=True, follow=True):
                     chunk_str = _strip_ansi(log_chunk.decode("utf-8", errors="replace"))
                     all_output.append(chunk_str)
-                    line_buffer += chunk_str
-                    while "\n" in line_buffer or "\r" in line_buffer:
-                        if "\n" in line_buffer:
-                            line, line_buffer = line_buffer.split("\n", 1)
-                        else:
-                            line, line_buffer = line_buffer.split("\r", 1)
+                    lines, line_buffer = _drain_stream_lines(line_buffer, chunk_str)
+                    for line in lines:
                         _emit_codex_stream_event(
                             line, stream_callback, True, last_emit_time
                         )
@@ -1592,12 +1717,11 @@ def execute_github_copilot(
 
                 # Parse tool calls from the log content
                 # Look for tool_calls in JSON responses
-                tool_call_pattern = r'"tool_calls":\s*\[(.*?)\]'
-                for match in re.finditer(tool_call_pattern, new_content, re.DOTALL):
+                for match in _TOOL_CALLS_RE.finditer(new_content):
                     try:
                         tool_calls_str = "[" + match.group(1) + "]"
                         # Clean up the JSON
-                        tool_calls_str = re.sub(r"\s+", " ", tool_calls_str)
+                        tool_calls_str = _WHITESPACE_RE.sub(" ", tool_calls_str)
                         tool_calls = json.loads(tool_calls_str)
 
                         for tool_call in tool_calls:
@@ -1959,97 +2083,33 @@ def execute_github_copilot(
 
                 last_emit_time = current_time
 
-                if any(
-                    stripped.startswith(s)
-                    for s in ["Total ", "Usage by", "Session exported"]
-                ):
+                if stripped.startswith(_COPILOT_SKIP_PREFIXES):
                     return
 
                 lower_content = stripped.lower()
-                linebreak_before_patterns = [
-                    "cloning",
-                    "clone ",
-                    "intent:",
-                    "i'll clone",
-                    "let me clone",
-                    "i'll start by",
-                    "first, i'll",
-                    "i will ",
-                    "let me ",
-                    "now i'll",
-                    "next, i'll",
-                    "analyzing",
-                    "examining",
-                ]
                 needs_linebreak = any(
-                    pattern in lower_content for pattern in linebreak_before_patterns
+                    pattern in lower_content
+                    for pattern in _COPILOT_LINEBREAK_BEFORE_PATTERNS
                 )
                 prefix = "\n" if needs_linebreak else ""
 
-                tool_start_patterns = [
-                    "reading file",
-                    "reading `",
-                    "writing file",
-                    "writing to",
-                    "creating file",
-                    "creating `",
-                    "modifying",
-                    "deleting",
-                    "searching",
-                    "running command",
-                    "executing",
-                    "checking",
-                    "analyzing",
-                    "scanning",
-                    "cloning",
-                    "fetching",
-                    "pulling",
-                    "pushing",
-                    "committing",
-                    "staging",
-                    "looking at",
-                    "examining",
-                ]
-                tool_complete_patterns = [
-                    "created `",
-                    "wrote to",
-                    "modified `",
-                    "deleted",
-                    "found",
-                    "completed",
-                    "successfully",
-                    "done",
-                    "finished",
-                    "updated `",
-                    "cloned",
-                    "fetched",
-                    "pulled",
-                    "pushed",
-                    "committed",
-                ]
-                intent_patterns = [
-                    "let me ",
-                    "i'll ",
-                    "i will ",
-                    "now i",
-                    "first,",
-                    "next,",
-                    "intent:",
-                    "plan:",
-                    "approach:",
-                ]
-
-                if any(pattern in lower_content for pattern in tool_start_patterns):
+                if any(
+                    pattern in lower_content
+                    for pattern in _COPILOT_TOOL_START_PATTERNS
+                ):
                     stream_callback(
                         {"type": "tool_start", "content": f"{prefix}{stripped}"}
                     )
                 elif any(
-                    pattern in lower_content for pattern in tool_complete_patterns
+                    pattern in lower_content
+                    for pattern in _COPILOT_TOOL_COMPLETE_PATTERNS
                 ):
                     stream_callback({"type": "tool_complete", "content": f"{stripped}"})
-                elif stripped.lower().startswith("error") or "error:" in lower_content:
+                elif lower_content.startswith("error") or "error:" in lower_content:
                     stream_callback({"type": "error", "content": f"{stripped}"})
-                elif any(pattern in lower_content for pattern in intent_patterns):
+                elif any(
+                    pattern in lower_content for pattern in _COPILOT_INTENT_PATTERNS
+                ):
                     stream_callback(
                         {"type": "thinking", "content": f"{prefix}💭 {stripped}"}
                     )
@@ -2065,13 +2125,8 @@ def execute_github_copilot(
                 if chunk:
                     chunk_str = _strip_ansi(chunk.decode("utf-8", errors="replace"))
                     all_output.append(chunk_str)
-                    line_buffer += chunk_str
-
-                    while "\n" in line_buffer or "\r" in line_buffer:
-                        if "\n" in line_buffer:
-                            line, line_buffer = line_buffer.split("\n", 1)
-                        else:
-                            line, line_buffer = line_buffer.split("\r", 1)
+                    lines, line_buffer = _drain_stream_lines(line_buffer, chunk_str)
+                    for line in lines:
                         emit_buffered_content(line, force=True)
 
                     # Parse logs periodically
@@ -2153,99 +2208,35 @@ def execute_github_copilot(
 
                 last_emit_time = current_time
 
-                if any(
-                    stripped.startswith(s)
-                    for s in ["Total ", "Usage by", "Session exported"]
-                ):
+                if stripped.startswith(_COPILOT_SKIP_PREFIXES):
                     return
 
                 lower_content = stripped.lower()
-                linebreak_before_patterns = [
-                    "cloning",
-                    "clone ",
-                    "intent:",
-                    "i'll clone",
-                    "let me clone",
-                    "i'll start by",
-                    "first, i'll",
-                    "i will ",
-                    "let me ",
-                    "now i'll",
-                    "next, i'll",
-                    "analyzing",
-                    "examining",
-                ]
                 needs_linebreak = any(
-                    pattern in lower_content for pattern in linebreak_before_patterns
+                    pattern in lower_content
+                    for pattern in _COPILOT_LINEBREAK_BEFORE_PATTERNS
                 )
                 prefix = "\n" if needs_linebreak else ""
 
-                tool_start_patterns = [
-                    "reading file",
-                    "reading `",
-                    "writing file",
-                    "writing to",
-                    "creating file",
-                    "creating `",
-                    "modifying",
-                    "deleting",
-                    "searching",
-                    "running command",
-                    "executing",
-                    "checking",
-                    "analyzing",
-                    "scanning",
-                    "cloning",
-                    "fetching",
-                    "pulling",
-                    "pushing",
-                    "committing",
-                    "staging",
-                    "looking at",
-                    "examining",
-                ]
-                tool_complete_patterns = [
-                    "created `",
-                    "wrote to",
-                    "modified `",
-                    "deleted",
-                    "found",
-                    "completed",
-                    "successfully",
-                    "done",
-                    "finished",
-                    "updated `",
-                    "cloned",
-                    "fetched",
-                    "pulled",
-                    "pushed",
-                    "committed",
-                ]
-                intent_patterns = [
-                    "let me ",
-                    "i'll ",
-                    "i will ",
-                    "now i",
-                    "first,",
-                    "next,",
-                    "intent:",
-                    "plan:",
-                    "approach:",
-                ]
-
-                if any(pattern in lower_content for pattern in tool_start_patterns):
+                if any(
+                    pattern in lower_content
+                    for pattern in _COPILOT_TOOL_START_PATTERNS
+                ):
                     stream_callback(
                         {"type": "tool_start", "content": f"{prefix}{stripped}"}
                     )
                 elif any(
-                    pattern in lower_content for pattern in tool_complete_patterns
+                    pattern in lower_content
+                    for pattern in _COPILOT_TOOL_COMPLETE_PATTERNS
                 ):
                     stream_callback(
                         {"type": "tool_complete", "content": f"\n{stripped}"}
                     )
-                elif stripped.lower().startswith("error") or "error:" in lower_content:
+                elif lower_content.startswith("error") or "error:" in lower_content:
                     stream_callback({"type": "error", "content": stripped})
-                elif any(pattern in lower_content for pattern in intent_patterns):
+                elif any(
+                    pattern in lower_content for pattern in _COPILOT_INTENT_PATTERNS
+                ):
                     stream_callback(
                         {"type": "thinking", "content": f"{prefix}💭 {stripped}"}
                     )
@@ -2268,49 +2259,50 @@ def execute_github_copilot(
                 log_positions = {}
                 copilot_log_dir = os.path.join(working_directory, ".copilot_logs")
                 last_log_check = 0
+                last_reload_check = 0.0
+                eof_reached = False
 
                 while True:
-                    container.reload()
-                    if container.status != "running":
-                        try:
-                            while True:
-                                ready, _, _ = select.select([socket._sock], [], [], 0.1)
-                                if ready:
-                                    data = socket._sock.recv(4096)
-                                    if data:
-                                        chunk_str = data.decode(
-                                            "utf-8", errors="replace"
-                                        )
-                                        all_output.append(chunk_str)
-                                        line_buffer += chunk_str
-                                        while (
-                                            "\n" in line_buffer or "\r" in line_buffer
-                                        ):
-                                            if "\n" in line_buffer:
-                                                line, line_buffer = line_buffer.split(
-                                                    "\n", 1
-                                                )
-                                            else:
-                                                line, line_buffer = line_buffer.split(
-                                                    "\r", 1
-                                                )
-                                            emit_buffered_content(line, force=True)
-                                    else:
-                                        break
-                                else:
-                                    break
-                        except:
-                            pass
-                        parse_tool_calls_from_logs(
-                            copilot_log_dir, log_positions, stream_callback
-                        )
-                        break
-
-                    if time_module.time() - start_time > timeout:
+                    current_time = time_module.time()
+                    if current_time - start_time > timeout:
                         logging.warning("Container execution timed out")
                         break
 
-                    current_time = time_module.time()
+                    if eof_reached or (current_time - last_reload_check) >= 0.5:
+                        container.reload()
+                        last_reload_check = current_time
+                        if container.status != "running":
+                            try:
+                                while True:
+                                    ready, _, _ = select.select(
+                                        [socket._sock], [], [], 0.1
+                                    )
+                                    if ready:
+                                        data = socket._sock.recv(65536)
+                                        if data:
+                                            chunk_str = data.decode(
+                                                "utf-8", errors="replace"
+                                            )
+                                            all_output.append(chunk_str)
+                                            lines, line_buffer = _drain_stream_lines(
+                                                line_buffer, chunk_str
+                                            )
+                                            for line in lines:
+                                                emit_buffered_content(line, force=True)
+                                        else:
+                                            break
+                                    else:
+                                        break
+                            except:
+                                pass
+                            parse_tool_calls_from_logs(
+                                copilot_log_dir, log_positions, stream_callback
+                            )
+                            break
+                        if eof_reached:
+                            time_module.sleep(0.1)
+                            continue
+
                     if current_time - last_log_check >= 0.5:
                         parse_tool_calls_from_logs(
                             copilot_log_dir, log_positions, stream_callback
@@ -2320,21 +2312,22 @@ def execute_github_copilot(
                     try:
                         ready, _, _ = select.select([socket._sock], [], [], 0.5)
                         if ready:
-                            data = socket._sock.recv(4096)
+                            data = socket._sock.recv(65536)
                             if data:
                                 chunk_str = _strip_ansi(
                                     data.decode("utf-8", errors="replace")
                                 )
                                 all_output.append(chunk_str)
-                                line_buffer += chunk_str
-                                while "\n" in line_buffer or "\r" in line_buffer:
-                                    if "\n" in line_buffer:
-                                        line, line_buffer = line_buffer.split("\n", 1)
-                                    else:
-                                        line, line_buffer = line_buffer.split("\r", 1)
+                                lines, line_buffer = _drain_stream_lines(
+                                    line_buffer, chunk_str
+                                )
+                                for line in lines:
                                     emit_buffered_content(line, force=True)
                                 if len(line_buffer) > 200:
                                     emit_buffered_content(line_buffer)
+                            else:
+                                eof_reached = True
+                                last_reload_check = 0.0
                     except BlockingIOError:
                         pass
                     except Exception as e:
@@ -2350,12 +2343,8 @@ def execute_github_copilot(
                             log_chunk.decode("utf-8", errors="replace")
                         )
                         all_output.append(chunk_str)
-                        line_buffer += chunk_str
-                        while "\n" in line_buffer or "\r" in line_buffer:
-                            if "\n" in line_buffer:
-                                line, line_buffer = line_buffer.split("\n", 1)
-                            else:
-                                line, line_buffer = line_buffer.split("\r", 1)
+                        lines, line_buffer = _drain_stream_lines(line_buffer, chunk_str)
+                        for line in lines:
                             emit_buffered_content(line, force=True)
                 except Exception as e2:
                     logging.warning(f"Fallback streaming also failed: {e2}")
@@ -2394,9 +2383,7 @@ def execute_github_copilot(
             try:
                 with open(session_md_path, "r") as f:
                     session_content = f.read()
-                session_match = re.search(
-                    r"\*\*Session ID:\*\*\s*`([a-f0-9-]+)`", session_content
-                )
+                session_match = _SESSION_ID_RE.search(session_content)
                 if session_match:
                     result_session_id = session_match.group(1)
                 os.remove(session_md_path)
