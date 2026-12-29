@@ -20,7 +20,7 @@ Guidance for coding agents working in `Josh-XT/SafeExecute`.
 - `Dockerfile` — Multi-layer image build ordered to keep expensive OS/Python/browser/Rust layers cached ahead of frequently refreshed coding CLIs and late workspace tool layers.
 - `scripts/`:
   - `kiro-cli.py` — Installed as `/usr/local/bin/kiro-cli`; lazily installs optional Kiro CLI on first use into the caller's scoped `$HOME/.local/share/safeexecute/kiro` with `flock` serialization and a stripped installer environment (never runs at image build time).
-  - `verify-coding-clis.py` — Credential-free build-time smoke test verifying `claude` (`>= 2.1.284`), `codex`, `copilot`, `grok`, `cursor-agent`, and that `/usr/local/bin/agent` still resolves to `/usr/local/bin/grok-build-cli`. Writes `/usr/local/share/safeexecute/coding-cli-versions.json`.
+  - `verify-coding-clis.py` — Credential-free build-time smoke test verifying `codex`, `copilot`, `grok`, `cursor-agent`, and that `/usr/local/bin/agent` still resolves to `/usr/local/bin/grok-build-cli`. Writes `/usr/local/share/safeexecute/coding-cli-versions.json`.
   - `install-mail-tools.sh` — Late layer installing `dnsutils`, PowerShell (`POWERSHELL_VERSION`, SHA-256 verified), and `ExchangeOnlineManagement` (`EXCHANGE_MODULE_VERSION`), verified as `safeexecute`.
   - `install-workspace-tools.sh` — Late layer installing `pandoc`, `lmodern`, `black`, `pylint`, `six`, global `eslint`, `prettier`, and `@typescript-eslint/parser`.
   - `eslint.config.cjs` — Fixed standalone JS/TS ESLint config installed at `/usr/local/share/safeexecute/eslint.config.cjs`.
@@ -35,7 +35,7 @@ Guidance for coding agents working in `Josh-XT/SafeExecute`.
 - **Network restriction**: Containers join the `safeexecute-restricted` bridge network (`internal=False` for public internet access) and run `_IPTABLES_BLOCK_PRIVATE` at startup (`cap_add=["NET_ADMIN"]`) to `ACCEPT` the Docker gateway IP (for reaching host services such as AGiXT) while `DROP`ping RFC 1918 and link-local ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`).
 - **Workspace isolation & bind mounts**: Host working directory is mounted at `/workspace` (`_resolve_docker_volume_path` handles Docker-in-Docker translation when `/.dockerenv` and `WORKING_DIRECTORY` are present). Root-created files are chowned back to `SAFEEXECUTE_HOST_UID:SAFEEXECUTE_HOST_GID`.
 - **Unprivileged image user**: The image creates `safeexecute` (`uid=1000`, `gid=1000`). Image build probes (`verify-coding-clis.py`, `verify-workspace-tools.py`, `install-mail-tools.sh` checks) run via `sudo -H -u safeexecute` with isolated temporary `HOME` directories and no provider credentials.
-- **No baked credentials**: Coding CLIs (`claude`, `codex`, `copilot`, `grok`, `cursor-agent`, optional `kiro-cli`) are installed without logging in. Runtime auth is injected per execution or supplied via scoped `HOME` by the caller (e.g. AGiXT / WorkConductor).
+- **No baked credentials**: Coding CLIs (`codex`, `copilot`, `grok`, `cursor-agent`, optional `kiro-cli`) are installed without logging in. Runtime auth is injected per execution or supplied via scoped `HOME` by the caller (e.g. AGiXT / WorkConductor).
 - **Alias invariant**: `/usr/local/bin/agent` MUST remain symlinked to `/usr/local/bin/grok-build-cli`. Cursor CLI is exposed only as `/usr/local/bin/cursor-agent` (from `/opt/cursor-cli/.local/bin/agent`).
 - **Git auth**: `_GIT_AUTH_SETUP` disables interactive prompts (`GIT_TERMINAL_PROMPT=0`, `GH_PROMPT_DISABLED=1`, `GIT_ASKPASS=/bin/false`) and uses `git config --global url.<token>.insteadOf` plus `~/.git-credentials` and `~/.netrc` when `GITHUB_TOKEN` is present.
 
@@ -43,7 +43,7 @@ Guidance for coding agents working in `Josh-XT/SafeExecute`.
 
 - Preserve layer caching boundaries in `Dockerfile`:
   1. OS packages, Rust toolchain, `safeexecute` user, Python scientific stack, Playwright Chromium, `copilot-sdk`, and pinned `typescript` (`TYPESCRIPT_VERSION`) come **before** `ARG CODING_CLI_REFRESH`.
-  2. `ARG CODING_CLI_REFRESH` invalidates only the coding CLI install layers (`@github/copilot@latest`, `@openai/codex@latest`, `@anthropic-ai/claude-code@latest`, Grok Build, Cursor) and `verify-coding-clis.py`.
+  2. `ARG CODING_CLI_REFRESH` invalidates only the coding CLI install layers (`@github/copilot@latest`, `@openai/codex@latest`, Grok Build, Cursor) and `verify-coding-clis.py`.
   3. Mail/Exchange tools (`install-mail-tools.sh`) and workspace document/lint tools (`install-workspace-tools.sh`) sit at the end so tool version bumps (`BLACK_VERSION`, `PYLINT_VERSION`, `ESLINT_VERSION`, `PRETTIER_VERSION`, `TYPESCRIPT_ESLINT_PARSER_VERSION`, `POWERSHELL_VERSION`, `EXCHANGE_MODULE_VERSION`) do not rebuild earlier layers.
 - Do **not** install Kiro during `Dockerfile` build; keep `scripts/kiro-cli.py` as an on-demand launcher (enforced by `tests/test_kiro_launcher.py`).
 - Local cache-friendly rebuild command:

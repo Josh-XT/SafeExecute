@@ -3,24 +3,17 @@
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import tempfile
 
 
-TOOLS = ("claude", "codex", "copilot", "grok", "cursor-agent")
-# Sonnet 5.5 requires this CLI release; older aliases select older models.
-MIN_CLAUDE_VERSION = (2, 1, 284)
+TOOLS = ("codex", "copilot", "grok", "cursor-agent")
 
 
 def validate_version(tool, output):
     output = output.strip()
     if not output:
         raise ValueError(f"{tool} returned no version")
-    if tool == "claude":
-        match = re.search(r"\b(\d+)\.(\d+)\.(\d+)(?![\w.-])", output)
-        if not match or tuple(map(int, match.groups())) < MIN_CLAUDE_VERSION:
-            raise ValueError(f"Claude Code >= 2.1.284 is required; found {output!r}")
     return output
 
 

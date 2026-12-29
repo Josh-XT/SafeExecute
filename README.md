@@ -42,7 +42,7 @@ provider login separately with an authorized account after deployment.
 
 ### Keeping Coding CLIs Current
 
-Daily image publication and every manual/push build refresh Claude Code, Codex,
+Daily image publication and every manual/push build refresh Codex,
 GitHub Copilot, Cursor, and Grok Build from their official latest installers.
 CI changes `CODING_CLI_REFRESH` on each build so Docker cannot reuse stale CLI
 installation layers. The scientific tools, browser, and TypeScript layers remain
@@ -52,10 +52,8 @@ cacheable. For a local refresh without discarding the entire build cache:
 docker build --pull --build-arg CODING_CLI_REFRESH="$(date -u +%Y%m%d%H%M%S)" -t joshxt/safeexecute:latest .
 ```
 
-All five bundled executables must pass a version probe as the unprivileged workspace
-user before an image is published. Claude must be at least 2.1.284 for the
-[Opus/Sonnet 5.5 aliases](https://code.claude.com/docs/en/model-config).
-Installed versions are recorded at
+All four bundled executables must pass a version probe as the unprivileged workspace
+user before an image is published. Installed versions are recorded at
 `/usr/local/share/safeexecute/coding-cli-versions.json`. These are credential-free
 startup checks, not end-to-end provider authentication or inference tests.
 

@@ -14,13 +14,6 @@ spec.loader.exec_module(verify)
 
 
 class CodingCliVersionsTest(unittest.TestCase):
-    def test_claude_requires_version_with_current_model_aliases(self):
-        for version in ("2.1.270 (Claude Code)", "2.1.283", "unknown", "2.1.284-beta"):
-            with self.subTest(version=version), self.assertRaises(ValueError):
-                verify.validate_version("claude", version)
-        for version in ("2.1.284 (Claude Code)", "2.1.300", "2.2.0", "3.0.0"):
-            self.assertEqual(verify.validate_version("claude", version), version)
-
     def test_cursor_date_versions_and_empty_output(self):
         self.assertEqual(
             verify.validate_version("cursor-agent", "2026.09.28-abc\n"),
@@ -36,7 +29,7 @@ class CodingCliVersionsTest(unittest.TestCase):
     def test_bundled_tools_probed_without_installing_optional_kiro(self, run, resolve):
         run.return_value = subprocess.CompletedProcess([], 0, "2.1.284", "")
         self.assertEqual(set(verify.inventory()), set(verify.TOOLS))
-        self.assertEqual(run.call_count, 5)
+        self.assertEqual(run.call_count, 4)
         self.assertNotIn("kiro-cli", verify.TOOLS)
         for call in run.call_args_list:
             self.assertEqual(call.args[0][1:], ["--version"])
@@ -50,9 +43,9 @@ class CodingCliVersionsTest(unittest.TestCase):
     @patch.object(verify.subprocess, "run")
     def test_failed_or_hung_tool_fails_build(self, run, resolve):
         for error in (
-            subprocess.CalledProcessError(1, "claude"),
-            subprocess.TimeoutExpired("claude", 45),
-            FileNotFoundError("claude"),
+            subprocess.CalledProcessError(1, "codex"),
+            subprocess.TimeoutExpired("codex", 45),
+            FileNotFoundError("codex"),
         ):
             run.side_effect = error
             with self.assertRaises(type(error)):

@@ -182,7 +182,7 @@ RUN npm install -g "typescript@${TYPESCRIPT_VERSION}" && \
 # cannot invalidate cached RUN layers that install packages tagged latest.
 ARG CODING_CLI_REFRESH=manual
 RUN test -n "$CODING_CLI_REFRESH" && \
-    npm install -g @github/copilot@latest @openai/codex@latest @anthropic-ai/claude-code@latest
+    npm install -g @github/copilot@latest @openai/codex@latest
 
 # Grok Build CLI. Runtime authentication is injected per AGiXT agent from the
 # configured ~/.grok/auth.json contents, so the image only ships the binary.
